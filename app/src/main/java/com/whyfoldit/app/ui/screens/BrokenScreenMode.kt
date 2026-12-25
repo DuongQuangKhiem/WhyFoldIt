@@ -102,6 +102,7 @@ fun BrokenScreenMode(
     val scope = rememberCoroutineScope()
     val overlayRunning by HingeOverlayService.isRunning.collectAsStateWithLifecycle()
     val overlayStatus by HingeOverlayService.statusMessage.collectAsStateWithLifecycle()
+    val overlayLog by HingeOverlayService.logLines.collectAsStateWithLifecycle()
 
     var triggerMode by remember { mutableStateOf(PrankTrigger.SNAP_OPEN) }
     var targetFolds by remember { mutableIntStateOf(3) }
@@ -245,6 +246,18 @@ fun BrokenScreenMode(
                         Spacer(Modifier.width(8.dp))
                         Text("TẮT OVERLAY ĐANG CHẠY", fontWeight = FontWeight.Bold)
                     }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        SetupSection("Nhật ký chẩn đoán (chụp màn hình gửi lại nếu vẫn lỗi)") {
+            if (overlayLog.isEmpty()) {
+                Text("Chưa có sự kiện. Bấm BẬT OVERLAY rồi gập/mở máy.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                overlayLog.forEach { line ->
+                    Text(line, fontSize = 10.sp, color = Color(0xFFB6F5C9), lineHeight = 13.sp)
                 }
             }
         }
