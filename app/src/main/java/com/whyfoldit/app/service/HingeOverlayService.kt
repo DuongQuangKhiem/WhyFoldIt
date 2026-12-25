@@ -20,6 +20,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -45,7 +46,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-class HingeOverlayService : Service(), SensorEventListener {
+class HingeOverlayService : Service(), SensorEventListener, DisplayManager.DisplayListener {
 
     companion object {
         const val ACTION_START = "com.whyfoldit.app.action.START_OVERLAY"
@@ -68,6 +69,7 @@ class HingeOverlayService : Service(), SensorEventListener {
 
     private lateinit var windowManager: WindowManager
     private lateinit var sensorManager: SensorManager
+    private lateinit var displayManager: DisplayManager
     private var hingeSensor: Sensor? = null
 
     private var overlayView: OledOverlayView? = null
@@ -87,7 +89,7 @@ class HingeOverlayService : Service(), SensorEventListener {
     private var isOverlayAttached = false   // Currently visible on inner display
     private var isTriggerScheduled = false
 
-    private var lastAngle = -1f
+    private var currentAngle = -1f
     private var wasFolded = false
     private var foldCount = 0
 
@@ -95,6 +97,7 @@ class HingeOverlayService : Service(), SensorEventListener {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         hingeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
         createNotificationChannel()
     }
@@ -112,22 +115,22 @@ class HingeOverlayService : Service(), SensorEventListener {
         lineToRight = intent?.getBooleanExtra(EXTRA_LINE_RIGHT, true) ?: true
         inkScale = intent?.getFloatExtra(EXTRA_INK_SCALE, 1.0f) ?: 1.0f
 
-        startForeground(NOTIF_ID, buildNotification())
-        _isRunning.value = true
-
-        // Reset state
         removeOverlayViews()
         isBrokenArmed = false
         isTriggerScheduled = false
-        lastAngle = -1f
-        wasFolded = false
+        currentAngle = -1f
+        // If started while on the narrow Cover Screen, mark wasFolded = true immediately!
+        wasFolded = !isInnerScreenExpanded()
         foldCount = 0
         handler.removeCallbacksAndMessages(null)
 
-        // Always listen to hinge sensor so we hide overlay on cover screen when folded closed
+        startForeground(NOTIF_ID, buildNotification())
+        _isRunning.value = true
+
         hingeSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
+        displayManager.registerDisplayListener(this, handler)
 
         if (triggerMode == 0) {
             isBrokenArmed = true
@@ -144,14 +147,64 @@ class HingeOverlayService : Service(), SensorEventListener {
         return START_STICKY
     }
 
+    private fun isInnerScreenExpanded(): Boolean {
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.toFloat()
+        val h = metrics.heightPixels.toFloat()
+        if (w <= 0f || h <= 0f) return true
+        val ratio = minOf(w, h) / maxOf(w, h)
+        // Cover screens (~21:9) have ratio ~0.40-0.46; Inner unfolded screens have ratio >= 0.70
+        return ratio >= 0.68f
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        evaluateDisplayTransition()
         if (isOverlayAttached) {
             handler.postDelayed({
                 updateHotspotPosition()
                 overlayView?.invalidate()
             }, 120L)
         }
+    }
+
+    override fun onDisplayAdded(displayId: Int) = Unit
+    override fun onDisplayRemoved(displayId: Int) = Unit
+    override fun onDisplayChanged(displayId: Int) {
+        evaluateDisplayTransition()
+    }
+
+    private fun evaluateDisplayTransition() {
+        val expanded = isInnerScreenExpanded()
+        if (!expanded) {
+            wasFolded = true
+            if (isBrokenArmed && isOverlayAttached) {
+                removeOverlayViews()
+            }
+            return
+        }
+
+        // Expanded to Inner Screen
+        if (isBrokenArmed && !isOverlayAttached) {
+            handler.postDelayed({
+                if (isBrokenArmed && isInnerScreenExpanded() && !isOverlayAttached) {
+                    attachOverlayViews(playSound = false)
+                }
+            }, 220L)
+        } else if (!isBrokenArmed && triggerMode == 1 && wasFolded && !isTriggerScheduled) {
+            scheduleSnapOpenTrigger()
+        }
+    }
+
+    private fun scheduleSnapOpenTrigger() {
+        isTriggerScheduled = true
+        wasFolded = false
+        handler.postDelayed({
+            if (!isBrokenArmed) {
+                isBrokenArmed = true
+                attachOverlayViews(playSound = true)
+            }
+        }, 280L)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -183,7 +236,6 @@ class HingeOverlayService : Service(), SensorEventListener {
             }
         }
 
-        // Small touch-hotspot ONLY over the black ink blob so tapping it spreads ink by ~1mm
         val hotspot = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnTouchListener { _, event ->
@@ -202,6 +254,7 @@ class HingeOverlayService : Service(), SensorEventListener {
             windowManager.addView(hotspot, hotspotParams)
             overlayView = visualView
             inkHotspotView = hotspot
+            updateNotification()
             if (playSound) {
                 SoundEngine.playGlassCrack(serviceScope)
             }
@@ -266,6 +319,10 @@ class HingeOverlayService : Service(), SensorEventListener {
         _isRunning.value = false
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
+        try {
+            displayManager.unregisterDisplayListener(this)
+        } catch (_: Throwable) {
+        }
         removeOverlayViews()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -275,6 +332,10 @@ class HingeOverlayService : Service(), SensorEventListener {
         _isRunning.value = false
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
+        try {
+            displayManager.unregisterDisplayListener(this)
+        } catch (_: Throwable) {
+        }
         removeOverlayViews()
         serviceScope.cancel()
         super.onDestroy()
@@ -285,12 +346,9 @@ class HingeOverlayService : Service(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_HINGE_ANGLE) return
         val angle = event.values.firstOrNull()?.coerceIn(0f, 180f) ?: return
+        currentAngle = angle
 
-        val prevAngle = if (lastAngle < 0f) angle else lastAngle
-        val isOpening = angle > prevAngle
-        lastAngle = angle
-
-        if (angle < 75f) {
+        if (angle < 100f) {
             wasFolded = true
         }
 
@@ -299,18 +357,18 @@ class HingeOverlayService : Service(), SensorEventListener {
         if (isBrokenArmed) {
             if (angle < 30f && isOverlayAttached) {
                 removeOverlayViews()
-            } else if (angle >= 85f && !isOverlayAttached) {
+            } else if (angle >= 85f && !isOverlayAttached && isInnerScreenExpanded()) {
                 handler.postDelayed({
-                    if (isBrokenArmed && lastAngle >= 85f && !isOverlayAttached) {
+                    if (isBrokenArmed && (currentAngle < 0f || currentAngle >= 85f) && !isOverlayAttached) {
                         attachOverlayViews(playSound = false)
                     }
-                }, 260L)
+                }, 220L)
             }
             return
         }
 
-        // Count completed fold cycles (closed/half < 65° -> opened > 140°)
-        if (wasFolded && isOpening && angle > 140f && triggerMode == 2) {
+        // Fold Trap: count fold cycles (folded < 100° -> opened >= 135°)
+        if (triggerMode == 2 && wasFolded && angle >= 135f) {
             wasFolded = false
             foldCount += 1
             if (foldCount >= targetFolds && !isTriggerScheduled) {
@@ -322,18 +380,9 @@ class HingeOverlayService : Service(), SensorEventListener {
             }
         }
 
-        // Snap Open: ONLY trigger when OPENING (isOpening == true) after being folded (< 75°)
-        if (triggerMode == 1 && wasFolded && isOpening && angle >= 115f && !isTriggerScheduled) {
-            isTriggerScheduled = true
-            wasFolded = false
-            handler.postDelayed({
-                if (lastAngle >= 100f && !isBrokenArmed) {
-                    isBrokenArmed = true
-                    attachOverlayViews(playSound = true)
-                } else {
-                    isTriggerScheduled = false
-                }
-            }, 280L)
+        // Snap Open: as soon as phone opens >= 120° after being folded (< 100° or cover screen)
+        if (triggerMode == 1 && wasFolded && angle >= 120f && !isTriggerScheduled) {
+            scheduleSnapOpenTrigger()
         }
     }
 
@@ -348,6 +397,11 @@ class HingeOverlayService : Service(), SensorEventListener {
             description = "Giữ vết mực đen & sọc OLED hiển thị trên màn hình thật"
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    private fun updateNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification())
     }
 
     private fun buildNotification(): Notification {
@@ -365,10 +419,21 @@ class HingeOverlayService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (isBrokenArmed) {
+            "WhyFoldIt · Vết mực & sọc OLED đang bật"
+        } else {
+            "WhyFoldIt · Đang chờ bạn gập/mở máy..."
+        }
+        val text = if (isBrokenArmed) {
+            "Chạm vào đây để TẮT · Chạm vào mực đen để loang thêm"
+        } else {
+            "Chạm vào đây để HỦY · Mở máy ra sẽ hiện vết nứt"
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("WhyFoldIt · Vết mực & sọc OLED đang bật")
-            .setContentText("Chạm vào đây để TẮT · Chạm vào vết mực đen để loang thêm")
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(stopPending)
             .addAction(0, "Tắt Overlay", stopPending)
             .addAction(0, "Mở App", openPending)
@@ -433,7 +498,7 @@ class OledOverlayView(
 
     private val solidBlackInkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.BLACK // 100% opaque solid black (#FF000000)
+        color = Color.BLACK
     }
 
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -461,7 +526,6 @@ class OledOverlayView(
         linePaint.strokeWidth = 2.0f * density
         canvas.drawLine(creaseX, 0f, creaseX, h, linePaint)
 
-        // Secondary hairline green beside main hinge line
         linePaint.color = Color.argb(180, 110, 255, 140)
         linePaint.strokeWidth = 0.8f * density
         canvas.drawLine(creaseX + 1.8f * density, impactY, creaseX + 1.8f * density, h, linePaint)
@@ -469,17 +533,16 @@ class OledOverlayView(
         // 2. Horizontal Green OLED lines mixed with Pink/Magenta dead-pixel lines
         val hOffsets = floatArrayOf(-5.2f, -3.4f, -1.6f, 0f, 1.7f, 3.6f, 5.4f)
         val hColors = intArrayOf(
-            Color.rgb(0, 255, 90),     // Bright OLED green
-            Color.rgb(255, 30, 145),   // Pink/Magenta line
-            Color.rgb(18, 255, 105),   // Bright OLED green
-            Color.rgb(12, 12, 14),     // Thin dead black gap
-            Color.rgb(0, 245, 80),     // Bright OLED green
-            Color.rgb(255, 55, 195),   // Pink/Magenta line
-            Color.rgb(40, 255, 115)    // Bright OLED green
+            Color.rgb(0, 255, 90),
+            Color.rgb(255, 30, 145),
+            Color.rgb(18, 255, 105),
+            Color.rgb(12, 12, 14),
+            Color.rgb(0, 245, 80),
+            Color.rgb(255, 55, 195),
+            Color.rgb(40, 255, 115)
         )
         val hWidths = floatArrayOf(1.5f, 1.1f, 1.9f, 1.1f, 1.8f, 1.0f, 1.3f)
 
-        // Soft green-magenta horizontal OLED bloom
         glowPaint.color = Color.argb(135, 0, 255, 100)
         glowPaint.strokeWidth = 11f * density
         canvas.drawLine(creaseX, impactY, endX, impactY, glowPaint)
@@ -491,7 +554,7 @@ class OledOverlayView(
             canvas.drawLine(creaseX, yLine, endX, yLine, linePaint)
         }
 
-        // 3. 100% Opaque Solid Black Ink Bleed Blob ("vết mực loang đen đậm, không mờ, không xuyên thấu")
+        // 3. 100% Opaque Solid Black Ink Bleed Blob
         val rx = 12f * density * inkScale + bleedRadiusPx
         val ry = 23f * density * inkScale + bleedRadiusPx * 1.25f
 
@@ -500,7 +563,6 @@ class OledOverlayView(
         canvas.drawPath(inkPath, rimPaint)
         canvas.drawPath(inkPath, solidBlackInkPaint)
 
-        // Small solid black satellite ink bleeds at the edges for realism
         val sat1R = 3.2f * density * inkScale + bleedRadiusPx * 0.25f
         val sat2R = 2.4f * density * inkScale + bleedRadiusPx * 0.20f
         canvas.drawCircle(creaseX + rx * 0.72f, impactY - ry * 0.35f, sat1R, solidBlackInkPaint)
@@ -512,7 +574,6 @@ class OledOverlayView(
         val points = 24
         for (i in 0 until points) {
             val angle = (i.toFloat() / points) * 2.0 * PI
-            // Deterministic organic lobe distortion so it looks like real liquid crystal bleed
             val lobe = 1.0f +
                 0.18f * sin(angle * 3.0 + 0.4).toFloat() +
                 0.11f * cos(angle * 5.0 - 0.7).toFloat() +
