@@ -101,6 +101,7 @@ fun BrokenScreenMode(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val overlayRunning by HingeOverlayService.isRunning.collectAsStateWithLifecycle()
+    val overlayStatus by HingeOverlayService.statusMessage.collectAsStateWithLifecycle()
 
     var triggerMode by remember { mutableStateOf(PrankTrigger.SNAP_OPEN) }
     var targetFolds by remember { mutableIntStateOf(3) }
@@ -203,7 +204,14 @@ fun BrokenScreenMode(
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Trạng thái: $overlayStatus",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = NeonCyan
+                )
+                Spacer(Modifier.height(10.dp))
 
                 if (!overlayRunning) {
                     Button(

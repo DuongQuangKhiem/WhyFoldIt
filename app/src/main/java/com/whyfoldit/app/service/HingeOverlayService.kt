@@ -37,11 +37,15 @@ import com.whyfoldit.app.R
 import com.whyfoldit.app.audio.SoundEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -65,6 +69,9 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _statusMessage = MutableStateFlow("Chưa bật")
+        val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
     }
 
     private lateinit var windowManager: WindowManager
@@ -77,6 +84,7 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
+    private var monitorJob: Job? = null
 
     private var triggerMode = 0
     private var targetFolds = 3
@@ -85,8 +93,8 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
     private var lineToRight = true
     private var inkScale = 1.0f
 
-    private var isBrokenArmed = false       // Trap has fired (screen is "broken")
-    private var isOverlayAttached = false   // Currently visible on inner display
+    private var isBrokenArmed = false
+    private var isOverlayAttached = false
     private var isTriggerScheduled = false
 
     private var currentAngle = -1f
@@ -119,18 +127,34 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
         isBrokenArmed = false
         isTriggerScheduled = false
         currentAngle = -1f
-        // If started while on the narrow Cover Screen, mark wasFolded = true immediately!
         wasFolded = !isInnerScreenExpanded()
         foldCount = 0
         handler.removeCallbacksAndMessages(null)
+        monitorJob?.cancel()
 
-        startForeground(NOTIF_ID, buildNotification())
+        try {
+            startForeground(NOTIF_ID, buildNotification())
+        } catch (t: Throwable) {
+            _statusMessage.value = "Lỗi ForegroundService: ${t.message}"
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         _isRunning.value = true
+        updateStatusText()
 
         hingeSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
         displayManager.registerDisplayListener(this, handler)
+
+        // Poll currentWindowMetrics every 250ms so cover <-> inner screen transitions are never missed
+        monitorJob = serviceScope.launch {
+            while (isActive) {
+                evaluateDisplayTransition()
+                delay(250L)
+            }
+        }
 
         if (triggerMode == 0) {
             isBrokenArmed = true
@@ -147,14 +171,18 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
         return START_STICKY
     }
 
+    private fun currentScreenSize(): Pair<Int, Int> {
+        val bounds = windowManager.currentWindowMetrics.bounds
+        return bounds.width() to bounds.height()
+    }
+
     private fun isInnerScreenExpanded(): Boolean {
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.toFloat()
-        val h = metrics.heightPixels.toFloat()
+        val (wInt, hInt) = currentScreenSize()
+        val w = wInt.toFloat()
+        val h = hInt.toFloat()
         if (w <= 0f || h <= 0f) return true
         val ratio = minOf(w, h) / maxOf(w, h)
-        // Cover screens (~21:9) have ratio ~0.40-0.46; Inner unfolded screens have ratio >= 0.70
-        return ratio >= 0.68f
+        return ratio >= 0.65f
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -177,7 +205,10 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
     private fun evaluateDisplayTransition() {
         val expanded = isInnerScreenExpanded()
         if (!expanded) {
-            wasFolded = true
+            if (!wasFolded) {
+                wasFolded = true
+                updateStatusText()
+            }
             if (isBrokenArmed && isOverlayAttached) {
                 removeOverlayViews()
             }
@@ -254,23 +285,23 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
             windowManager.addView(hotspot, hotspotParams)
             overlayView = visualView
             inkHotspotView = hotspot
+            updateStatusText()
             updateNotification()
             if (playSound) {
                 SoundEngine.playGlassCrack(serviceScope)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            _statusMessage.value = "Lỗi addView Overlay: ${t.message}"
             stopSelfCleanly()
         }
     }
 
     private fun createHotspotLayoutParams(extraBleedPx: Float): WindowManager.LayoutParams {
-        val metrics = resources.displayMetrics
-        val density = metrics.density
+        val density = resources.displayMetrics.density
         val wPx = ((42f * inkScale * density) + extraBleedPx * 2f).toInt().coerceAtLeast(60)
         val hPx = ((64f * inkScale * density) + extraBleedPx * 2f).toInt().coerceAtLeast(80)
 
-        val screenW = metrics.widthPixels
-        val screenH = metrics.heightPixels
+        val (screenW, screenH) = currentScreenSize()
         val xPos = (screenW * 0.5f - wPx / 2f).toInt()
         val yPos = (screenH * impactYRatio.coerceIn(0.15f, 0.85f) - hPx / 2f).toInt()
 
@@ -317,6 +348,8 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
 
     private fun stopSelfCleanly() {
         _isRunning.value = false
+        _statusMessage.value = "Đã tắt"
+        monitorJob?.cancel()
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
         try {
@@ -330,6 +363,7 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
 
     override fun onDestroy() {
         _isRunning.value = false
+        monitorJob?.cancel()
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
         try {
@@ -348,12 +382,11 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
         val angle = event.values.firstOrNull()?.coerceIn(0f, 180f) ?: return
         currentAngle = angle
 
-        if (angle < 100f) {
+        if (angle < 100f && !wasFolded) {
             wasFolded = true
+            updateStatusText()
         }
 
-        // If already broken, hide when folded shut (< 30°) so it doesn't show on cover screen,
-        // and re-attach when unfolded (>= 85°)
         if (isBrokenArmed) {
             if (angle < 30f && isOverlayAttached) {
                 removeOverlayViews()
@@ -367,10 +400,10 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
             return
         }
 
-        // Fold Trap: count fold cycles (folded < 100° -> opened >= 135°)
         if (triggerMode == 2 && wasFolded && angle >= 135f) {
             wasFolded = false
             foldCount += 1
+            updateStatusText()
             if (foldCount >= targetFolds && !isTriggerScheduled) {
                 isTriggerScheduled = true
                 handler.postDelayed({
@@ -380,13 +413,24 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
             }
         }
 
-        // Snap Open: as soon as phone opens >= 120° after being folded (< 100° or cover screen)
         if (triggerMode == 1 && wasFolded && angle >= 120f && !isTriggerScheduled) {
             scheduleSnapOpenTrigger()
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    private fun updateStatusText() {
+        val (w, h) = currentScreenSize()
+        val screenLabel = if (isInnerScreenExpanded()) "Màn Trong (${w}x${h})" else "Màn Ngoài (${w}x${h})"
+        _statusMessage.value = when {
+            isBrokenArmed -> "ĐÃ KÍCH HOẠT · $screenLabel"
+            triggerMode == 1 -> if (wasFolded) "Đã gập · Mở máy ra sẽ vỡ! ($screenLabel)" else "Hãy gập máy lại (<100°) rồi mở ra ($screenLabel)"
+            triggerMode == 2 -> "Bẫy gập: $foldCount/$targetFolds lần ($screenLabel)"
+            triggerMode == 3 -> "Đang đếm ngược ${delaySec}s... ($screenLabel)"
+            else -> screenLabel
+        }
+    }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -442,13 +486,6 @@ class HingeOverlayService : Service(), SensorEventListener, DisplayManager.Displ
     }
 }
 
-/**
- * Realistic OLED damage overlay:
- * - Vertical OLED green driver line from top to bottom along the hinge
- * - Horizontal green lines mixed with pink/magenta dead-pixel lines
- * - 100% opaque solid black OLED ink-bleed blob (no transparency)
- * - Touching the ink blob slowly spreads it outward by ~1mm like real liquid crystal bleed
- */
 class OledOverlayView(
     context: Context,
     private val impactYRatio: Float,
