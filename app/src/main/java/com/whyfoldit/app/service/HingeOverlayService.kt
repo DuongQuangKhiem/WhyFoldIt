@@ -1,5 +1,7 @@
 package com.whyfoldit.app.service
 
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,14 +9,13 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RadialGradient
-import android.graphics.Shader
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -23,13 +24,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import androidx.core.app.NotificationCompat
 import com.whyfoldit.app.MainActivity
 import com.whyfoldit.app.R
-import com.whyfoldit.app.audio.HapticHelper
 import com.whyfoldit.app.audio.SoundEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +41,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.abs
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.random.Random
 
 class HingeOverlayService : Service(), SensorEventListener {
 
@@ -49,12 +51,13 @@ class HingeOverlayService : Service(), SensorEventListener {
         const val ACTION_START = "com.whyfoldit.app.action.START_OVERLAY"
         const val ACTION_STOP = "com.whyfoldit.app.action.STOP_OVERLAY"
 
-        const val EXTRA_TRIGGER_MODE = "trigger_mode"     // 0 = IMMEDIATE, 1 = SNAP_OPEN, 2 = FOLD_TRAP, 3 = DELAYED
-        const val EXTRA_SEVERITY = "severity"             // 0 = SAMPLE_L_GLOW, 1 = HAIRLINE, 2 = OLED_INK, 3 = TOTAL_DEATH
+        // 0 = IMMEDIATE, 1 = SNAP_OPEN, 2 = FOLD_TRAP, 3 = DELAYED
+        const val EXTRA_TRIGGER_MODE = "trigger_mode"
         const val EXTRA_TARGET_FOLDS = "target_folds"
         const val EXTRA_DELAY_SEC = "delay_sec"
         const val EXTRA_IMPACT_Y = "impact_y"
         const val EXTRA_LINE_RIGHT = "line_right"
+        const val EXTRA_INK_SCALE = "ink_scale"
 
         private const val CHANNEL_ID = "whyfoldit_overlay_channel"
         private const val NOTIF_ID = 1001
@@ -66,22 +69,26 @@ class HingeOverlayService : Service(), SensorEventListener {
     private lateinit var windowManager: WindowManager
     private lateinit var sensorManager: SensorManager
     private var hingeSensor: Sensor? = null
+
     private var overlayView: OledOverlayView? = null
+    private var inkHotspotView: View? = null
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
 
     private var triggerMode = 0
-    private var severity = 0
     private var targetFolds = 3
     private var delaySec = 5
-    private var impactYRatio = 0.56f
+    private var impactYRatio = 0.55f
     private var lineToRight = true
+    private var inkScale = 1.0f
 
-    private var isBrokenShown = false
-    private var lastAngle = 180f
-    private var lastTimeNs = 0L
-    private var wasClosedOrHalf = false
+    private var isBrokenArmed = false       // Trap has fired (screen is "broken")
+    private var isOverlayAttached = false   // Currently visible on inner display
+    private var isTriggerScheduled = false
+
+    private var lastAngle = -1f
+    private var wasFolded = false
     private var foldCount = 0
 
     override fun onCreate() {
@@ -99,51 +106,67 @@ class HingeOverlayService : Service(), SensorEventListener {
         }
 
         triggerMode = intent?.getIntExtra(EXTRA_TRIGGER_MODE, 0) ?: 0
-        severity = intent?.getIntExtra(EXTRA_SEVERITY, 0) ?: 0
         targetFolds = intent?.getIntExtra(EXTRA_TARGET_FOLDS, 3) ?: 3
         delaySec = intent?.getIntExtra(EXTRA_DELAY_SEC, 5) ?: 5
-        impactYRatio = intent?.getFloatExtra(EXTRA_IMPACT_Y, 0.56f) ?: 0.56f
+        impactYRatio = intent?.getFloatExtra(EXTRA_IMPACT_Y, 0.55f) ?: 0.55f
         lineToRight = intent?.getBooleanExtra(EXTRA_LINE_RIGHT, true) ?: true
+        inkScale = intent?.getFloatExtra(EXTRA_INK_SCALE, 1.0f) ?: 1.0f
 
         startForeground(NOTIF_ID, buildNotification())
         _isRunning.value = true
 
         // Reset state
-        removeOverlayView()
-        isBrokenShown = false
+        removeOverlayViews()
+        isBrokenArmed = false
+        isTriggerScheduled = false
+        lastAngle = -1f
+        wasFolded = false
         foldCount = 0
-        wasClosedOrHalf = false
         handler.removeCallbacksAndMessages(null)
 
+        // Always listen to hinge sensor so we hide overlay on cover screen when folded closed
+        hingeSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+
         if (triggerMode == 0) {
-            // Immediate overlay
-            showBrokenOverlay(playEffect = true)
-        } else {
-            hingeSensor?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-            }
-            if (triggerMode == 3) {
-                handler.postDelayed({
-                    if (!isBrokenShown) showBrokenOverlay(playEffect = true)
-                }, delaySec * 1000L)
-            }
+            isBrokenArmed = true
+            attachOverlayViews(playSound = true)
+        } else if (triggerMode == 3) {
+            handler.postDelayed({
+                if (!isBrokenArmed) {
+                    isBrokenArmed = true
+                    attachOverlayViews(playSound = true)
+                }
+            }, delaySec * 1000L)
         }
 
         return START_STICKY
     }
 
-    private fun showBrokenOverlay(playEffect: Boolean) {
-        if (isBrokenShown) return
-        isBrokenShown = true
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isOverlayAttached) {
+            handler.postDelayed({
+                updateHotspotPosition()
+                overlayView?.invalidate()
+            }, 120L)
+        }
+    }
 
-        val view = OledOverlayView(
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachOverlayViews(playSound: Boolean) {
+        if (isOverlayAttached) return
+        isOverlayAttached = true
+
+        val visualView = OledOverlayView(
             context = this,
-            severity = severity,
             impactYRatio = impactYRatio,
-            lineToRight = lineToRight
+            lineToRight = lineToRight,
+            inkScale = inkScale
         )
 
-        val params = WindowManager.LayoutParams(
+        val visualParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -160,33 +183,90 @@ class HingeOverlayService : Service(), SensorEventListener {
             }
         }
 
+        // Small touch-hotspot ONLY over the black ink blob so tapping it spreads ink by ~1mm
+        val hotspot = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    visualView.triggerSlowBleed1mm()
+                    updateHotspotPosition(visualView.currentBleedPx())
+                }
+                false
+            }
+        }
+
+        val hotspotParams = createHotspotLayoutParams(0f)
+
         try {
-            windowManager.addView(view, params)
-            overlayView = view
-            if (playEffect) {
+            windowManager.addView(visualView, visualParams)
+            windowManager.addView(hotspot, hotspotParams)
+            overlayView = visualView
+            inkHotspotView = hotspot
+            if (playSound) {
                 SoundEngine.playGlassCrack(serviceScope)
-                HapticHelper.vibrateImpact(this, 160L)
             }
         } catch (_: Throwable) {
             stopSelfCleanly()
         }
     }
 
-    private fun removeOverlayView() {
+    private fun createHotspotLayoutParams(extraBleedPx: Float): WindowManager.LayoutParams {
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+        val wPx = ((42f * inkScale * density) + extraBleedPx * 2f).toInt().coerceAtLeast(60)
+        val hPx = ((64f * inkScale * density) + extraBleedPx * 2f).toInt().coerceAtLeast(80)
+
+        val screenW = metrics.widthPixels
+        val screenH = metrics.heightPixels
+        val xPos = (screenW * 0.5f - wPx / 2f).toInt()
+        val yPos = (screenH * impactYRatio.coerceIn(0.15f, 0.85f) - hPx / 2f).toInt()
+
+        return WindowManager.LayoutParams(
+            wPx,
+            hPx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = xPos
+            y = yPos
+        }
+    }
+
+    private fun updateHotspotPosition(extraBleedPx: Float = overlayView?.currentBleedPx() ?: 0f) {
+        val hotspot = inkHotspotView ?: return
+        try {
+            windowManager.updateViewLayout(hotspot, createHotspotLayoutParams(extraBleedPx))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun removeOverlayViews() {
+        isOverlayAttached = false
         overlayView?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Throwable) {
             }
         }
+        inkHotspotView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
+            }
+        }
         overlayView = null
+        inkHotspotView = null
     }
 
     private fun stopSelfCleanly() {
         _isRunning.value = false
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
-        removeOverlayView()
+        removeOverlayViews()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -195,7 +275,7 @@ class HingeOverlayService : Service(), SensorEventListener {
         _isRunning.value = false
         handler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
-        removeOverlayView()
+        removeOverlayViews()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -203,31 +283,57 @@ class HingeOverlayService : Service(), SensorEventListener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_HINGE_ANGLE || isBrokenShown) return
+        if (event.sensor.type != Sensor.TYPE_HINGE_ANGLE) return
         val angle = event.values.firstOrNull()?.coerceIn(0f, 180f) ?: return
-        val nowNs = event.timestamp
-        val velocity = if (lastTimeNs > 0L && nowNs > lastTimeNs) {
-            val dt = (nowNs - lastTimeNs) / 1_000_000_000f
-            if (dt > 0.002f) (angle - lastAngle) / dt else 0f
-        } else 0f
+
+        val prevAngle = if (lastAngle < 0f) angle else lastAngle
+        val isOpening = angle > prevAngle
         lastAngle = angle
-        lastTimeNs = nowNs
 
-        if (angle < 65f) {
-            wasClosedOrHalf = true
-        } else if (wasClosedOrHalf && angle > 145f) {
-            wasClosedOrHalf = false
+        if (angle < 75f) {
+            wasFolded = true
+        }
+
+        // If already broken, hide when folded shut (< 30°) so it doesn't show on cover screen,
+        // and re-attach when unfolded (>= 85°)
+        if (isBrokenArmed) {
+            if (angle < 30f && isOverlayAttached) {
+                removeOverlayViews()
+            } else if (angle >= 85f && !isOverlayAttached) {
+                handler.postDelayed({
+                    if (isBrokenArmed && lastAngle >= 85f && !isOverlayAttached) {
+                        attachOverlayViews(playSound = false)
+                    }
+                }, 260L)
+            }
+            return
+        }
+
+        // Count completed fold cycles (closed/half < 65° -> opened > 140°)
+        if (wasFolded && isOpening && angle > 140f && triggerMode == 2) {
+            wasFolded = false
             foldCount += 1
+            if (foldCount >= targetFolds && !isTriggerScheduled) {
+                isTriggerScheduled = true
+                handler.postDelayed({
+                    isBrokenArmed = true
+                    attachOverlayViews(playSound = true)
+                }, 260L)
+            }
         }
 
-        val triggered = when (triggerMode) {
-            1 -> (abs(velocity) > 105f && angle > 110f) || (angle in 135f..180f && abs(velocity) > 40f)
-            2 -> foldCount >= targetFolds
-            else -> false
-        }
-
-        if (triggered) {
-            showBrokenOverlay(playEffect = true)
+        // Snap Open: ONLY trigger when OPENING (isOpening == true) after being folded (< 75°)
+        if (triggerMode == 1 && wasFolded && isOpening && angle >= 115f && !isTriggerScheduled) {
+            isTriggerScheduled = true
+            wasFolded = false
+            handler.postDelayed({
+                if (lastAngle >= 100f && !isBrokenArmed) {
+                    isBrokenArmed = true
+                    attachOverlayViews(playSound = true)
+                } else {
+                    isTriggerScheduled = false
+                }
+            }, 280L)
         }
     }
 
@@ -239,10 +345,9 @@ class HingeOverlayService : Service(), SensorEventListener {
             "WhyFoldIt Overlay",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Giữ vết nứt/mực loang hiển thị trên màn hình thật"
+            description = "Giữ vết mực đen & sọc OLED hiển thị trên màn hình thật"
         }
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     private fun buildNotification(): Notification {
@@ -262,8 +367,8 @@ class HingeOverlayService : Service(), SensorEventListener {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("WhyFoldIt · Vết hỏng đang bật trên màn hình")
-            .setContentText("Chạm vào đây để TẮT vết nứt & mực loang")
+            .setContentTitle("WhyFoldIt · Vết mực & sọc OLED đang bật")
+            .setContentText("Chạm vào đây để TẮT · Chạm vào vết mực đen để loang thêm")
             .setContentIntent(stopPending)
             .addAction(0, "Tắt Overlay", stopPending)
             .addAction(0, "Mở App", openPending)
@@ -273,38 +378,67 @@ class HingeOverlayService : Service(), SensorEventListener {
 }
 
 /**
- * Custom View rendering realistic foldable OLED damage (L-shape glowing white bars + jagged black ink blob)
- * directly over the system UI while allowing all touches to pass through.
+ * Realistic OLED damage overlay:
+ * - Vertical OLED green driver line from top to bottom along the hinge
+ * - Horizontal green lines mixed with pink/magenta dead-pixel lines
+ * - 100% opaque solid black OLED ink-bleed blob (no transparency)
+ * - Touching the ink blob slowly spreads it outward by ~1mm like real liquid crystal bleed
  */
 class OledOverlayView(
     context: Context,
-    private val severity: Int,
     private val impactYRatio: Float,
-    private val lineToRight: Boolean
+    private val lineToRight: Boolean,
+    private val inkScale: Float
 ) : View(context) {
 
     init {
         setLayerType(LAYER_TYPE_SOFTWARE, null)
     }
 
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        maskFilter = BlurMaskFilter(22f, BlurMaskFilter.Blur.NORMAL)
+    private var bleedRadiusPx = 0f
+    private var bleedAnimator: ValueAnimator? = null
+
+    fun currentBleedPx(): Float = bleedRadiusPx
+
+    fun triggerSlowBleed1mm() {
+        val oneMmPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_MM,
+            1.0f,
+            resources.displayMetrics
+        )
+        val start = bleedRadiusPx
+        val target = (bleedRadiusPx + oneMmPx).coerceAtMost(oneMmPx * 12f)
+        bleedAnimator?.cancel()
+        bleedAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = 1750L
+            interpolator = DecelerateInterpolator(2.2f)
+            addUpdateListener { anim ->
+                bleedRadiusPx = anim.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
     }
 
-    private val coreLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.BUTT
+        maskFilter = BlurMaskFilter(9f, BlurMaskFilter.Blur.NORMAL)
+    }
+
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.BUTT
     }
 
-    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val solidBlackInkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.rgb(6, 6, 10)
+        color = Color.BLACK // 100% opaque solid black (#FF000000)
     }
 
-    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.rgb(12, 16, 24)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -313,153 +447,81 @@ class OledOverlayView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val density = resources.displayMetrics.density
         val creaseX = w * 0.5f
         val impactY = h * impactYRatio.coerceIn(0.15f, 0.85f)
-
-        when (severity) {
-            0 -> drawSampleLGlowAndInk(canvas, w, h, creaseX, impactY)
-            else -> drawClassicCreaseDamage(canvas, w, h, creaseX, impactY)
-        }
-    }
-
-    private fun drawSampleLGlowAndInk(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        creaseX: Float,
-        impactY: Float
-    ) {
         val endX = if (lineToRight) w else 0f
-        val density = resources.displayMetrics.density
 
-        // 1. Vertical glowing white/cream line from impact point to bottom edge along hinge
-        glowPaint.color = Color.argb(145, 255, 248, 225)
-        glowPaint.strokeWidth = 9f * density
-        canvas.drawLine(creaseX, impactY, creaseX, h, glowPaint)
+        // 1. Vertical OLED Green Line from top to bottom along the hinge
+        glowPaint.color = Color.argb(145, 0, 255, 85)
+        glowPaint.strokeWidth = 5.5f * density
+        canvas.drawLine(creaseX, 0f, creaseX, h, glowPaint)
 
-        coreLinePaint.color = Color.rgb(255, 253, 245)
-        coreLinePaint.strokeWidth = 2.6f * density
-        canvas.drawLine(creaseX, impactY, creaseX, h, coreLinePaint)
+        linePaint.color = Color.rgb(20, 255, 95)
+        linePaint.strokeWidth = 2.0f * density
+        canvas.drawLine(creaseX, 0f, creaseX, h, linePaint)
 
-        // 2. Horizontal double-white glowing bar shooting across half-screen (matching reference photos)
-        val barOffset = 2.5f * density
-        glowPaint.color = Color.argb(165, 225, 248, 255)
-        glowPaint.strokeWidth = 14f * density
+        // Secondary hairline green beside main hinge line
+        linePaint.color = Color.argb(180, 110, 255, 140)
+        linePaint.strokeWidth = 0.8f * density
+        canvas.drawLine(creaseX + 1.8f * density, impactY, creaseX + 1.8f * density, h, linePaint)
+
+        // 2. Horizontal Green OLED lines mixed with Pink/Magenta dead-pixel lines
+        val hOffsets = floatArrayOf(-5.2f, -3.4f, -1.6f, 0f, 1.7f, 3.6f, 5.4f)
+        val hColors = intArrayOf(
+            Color.rgb(0, 255, 90),     // Bright OLED green
+            Color.rgb(255, 30, 145),   // Pink/Magenta line
+            Color.rgb(18, 255, 105),   // Bright OLED green
+            Color.rgb(12, 12, 14),     // Thin dead black gap
+            Color.rgb(0, 245, 80),     // Bright OLED green
+            Color.rgb(255, 55, 195),   // Pink/Magenta line
+            Color.rgb(40, 255, 115)    // Bright OLED green
+        )
+        val hWidths = floatArrayOf(1.5f, 1.1f, 1.9f, 1.1f, 1.8f, 1.0f, 1.3f)
+
+        // Soft green-magenta horizontal OLED bloom
+        glowPaint.color = Color.argb(135, 0, 255, 100)
+        glowPaint.strokeWidth = 11f * density
         canvas.drawLine(creaseX, impactY, endX, impactY, glowPaint)
 
-        // Upper bright beam
-        coreLinePaint.color = Color.WHITE
-        coreLinePaint.strokeWidth = 3.2f * density
-        canvas.drawLine(creaseX, impactY - barOffset, endX, impactY - barOffset, coreLinePaint)
-
-        // Subtle dark/gray separator between the double bright streaks
-        coreLinePaint.color = Color.argb(170, 90, 95, 110)
-        coreLinePaint.strokeWidth = 1.4f * density
-        canvas.drawLine(creaseX, impactY, endX, impactY, coreLinePaint)
-
-        // Lower bright beam
-        coreLinePaint.color = Color.WHITE
-        coreLinePaint.strokeWidth = 3.2f * density
-        canvas.drawLine(creaseX, impactY + barOffset, endX, impactY + barOffset, coreLinePaint)
-
-        // 3. Dark purple/gray OLED bruise halo around the impact point
-        val haloRadius = 32f * density
-        haloPaint.shader = RadialGradient(
-            creaseX, impactY, haloRadius,
-            intArrayOf(
-                Color.argb(230, 10, 10, 16),
-                Color.argb(140, 45, 28, 70),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0.2f, 0.55f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(creaseX, impactY, haloRadius, haloPaint)
-
-        // 4. Jagged black OLED ink-bleed blob ("vết mực loang đen") right on the hinge
-        val rx = 11f * density
-        val ry = 22f * density
-        val inkPath = Path().apply {
-            moveTo(creaseX, impactY - ry)
-            lineTo(creaseX + rx * 0.55f, impactY - ry * 0.48f)
-            lineTo(creaseX + rx, impactY - ry * 0.1f)
-            lineTo(creaseX + rx * 0.85f, impactY + ry * 0.35f)
-            lineTo(creaseX + rx * 0.3f, impactY + ry * 0.78f)
-            lineTo(creaseX - rx * 0.1f, impactY + ry)
-            lineTo(creaseX - rx * 0.65f, impactY + ry * 0.52f)
-            lineTo(creaseX - rx * 0.95f, impactY + ry * 0.05f)
-            lineTo(creaseX - rx * 0.6f, impactY - ry * 0.55f)
-            close()
+        for (i in hOffsets.indices) {
+            val yLine = impactY + hOffsets[i] * density
+            linePaint.color = hColors[i]
+            linePaint.strokeWidth = hWidths[i] * density
+            canvas.drawLine(creaseX, yLine, endX, yLine, linePaint)
         }
-        canvas.drawPath(inkPath, inkPaint)
 
-        // Tiny glossy inner highlight inside the ink blob
-        val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(75, 160, 175, 200)
-        }
-        canvas.drawCircle(creaseX + rx * 0.15f, impactY - ry * 0.15f, 2.5f * density, sheenPaint)
+        // 3. 100% Opaque Solid Black Ink Bleed Blob ("vết mực loang đen đậm, không mờ, không xuyên thấu")
+        val rx = 12f * density * inkScale + bleedRadiusPx
+        val ry = 23f * density * inkScale + bleedRadiusPx * 1.25f
+
+        val inkPath = buildOrganicInkPath(creaseX, impactY, rx, ry)
+        rimPaint.strokeWidth = 1.6f * density
+        canvas.drawPath(inkPath, rimPaint)
+        canvas.drawPath(inkPath, solidBlackInkPaint)
+
+        // Small solid black satellite ink bleeds at the edges for realism
+        val sat1R = 3.2f * density * inkScale + bleedRadiusPx * 0.25f
+        val sat2R = 2.4f * density * inkScale + bleedRadiusPx * 0.20f
+        canvas.drawCircle(creaseX + rx * 0.72f, impactY - ry * 0.35f, sat1R, solidBlackInkPaint)
+        canvas.drawCircle(creaseX - rx * 0.55f, impactY + ry * 0.62f, sat2R, solidBlackInkPaint)
     }
 
-    private fun drawClassicCreaseDamage(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        creaseX: Float,
-        impactY: Float
-    ) {
-        val rnd = Random(42)
-        val density = resources.displayMetrics.density
-
-        // Vertical laser lines
-        val lineCount = if (severity >= 3) 12 else 4
-        for (i in 0 until lineCount) {
-            val offset = (rnd.nextFloat() - 0.5f) * 14f * density
-            coreLinePaint.color = when (i % 3) {
-                0 -> Color.argb(210, 0, 255, 102)
-                1 -> Color.argb(190, 255, 0, 170)
-                else -> Color.argb(180, 255, 255, 255)
-            }
-            coreLinePaint.strokeWidth = (0.8f + rnd.nextFloat() * 1.8f) * density
-            canvas.drawLine(creaseX + offset, 0f, creaseX + offset, h, coreLinePaint)
+    private fun buildOrganicInkPath(cx: Float, cy: Float, rx: Float, ry: Float): Path {
+        val path = Path()
+        val points = 24
+        for (i in 0 until points) {
+            val angle = (i.toFloat() / points) * 2.0 * PI
+            // Deterministic organic lobe distortion so it looks like real liquid crystal bleed
+            val lobe = 1.0f +
+                0.18f * sin(angle * 3.0 + 0.4).toFloat() +
+                0.11f * cos(angle * 5.0 - 0.7).toFloat() +
+                0.06f * sin(angle * 7.0).toFloat()
+            val px = cx + cos(angle).toFloat() * rx * lobe
+            val py = cy + sin(angle).toFloat() * ry * lobe
+            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
         }
-
-        // Ink blobs along crease
-        if (severity >= 2) {
-            val blobs = if (severity >= 3) 14 else 7
-            for (b in 0 until blobs) {
-                val cy = h * (0.12f + 0.76f * (b + 0.5f) / blobs)
-                val cx = creaseX + (rnd.nextFloat() - 0.5f) * 10f * density
-                val r = (18f + rnd.nextFloat() * 34f) * density
-                haloPaint.shader = RadialGradient(
-                    cx, cy, r * 1.2f,
-                    intArrayOf(Color.BLACK, Color.argb(200, 55, 20, 110), Color.TRANSPARENT),
-                    floatArrayOf(0.5f, 0.78f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawCircle(cx, cy, r * 1.2f, haloPaint)
-                canvas.drawCircle(cx, cy, r * 0.72f, inkPaint)
-            }
-        }
-
-        // Spiderweb cracks
-        val crackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.argb(220, 255, 255, 255)
-            strokeWidth = 1.4f * density
-        }
-        for (r in 0 until 12) {
-            var px = creaseX
-            var py = impactY
-            var ang = rnd.nextFloat() * 2f * Math.PI.toFloat()
-            val p = Path().apply { moveTo(px, py) }
-            for (s in 0 until 6) {
-                val step = (20f + rnd.nextFloat() * 45f) * density
-                ang += (rnd.nextFloat() - 0.5f) * 0.5f
-                px += cos(ang) * step
-                py += sin(ang) * step
-                p.lineTo(px, py)
-            }
-            canvas.drawPath(p, crackPaint)
-        }
+        path.close()
+        return path
     }
 }
